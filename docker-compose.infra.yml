@@ -1,0 +1,63 @@
+# Email Campaign Service (no-auth backend) — Infrastructure (ClickHouse + Redis)
+# Isolated from RCS and the original email backend: separate containers, ports, volumes.
+#
+# Start:  docker compose -f docker-compose.infra.yml up -d
+# Stop:   docker compose -f docker-compose.infra.yml down
+# Logs:   docker compose -f docker-compose.infra.yml logs -f
+#
+# Ports (host:container) — picked to avoid existing services:
+#   ClickHouse HTTP:    8125:8123  (RCS 8123, existing email 8124 — both untouched)
+#   ClickHouse Native:  9002:9000  (RCS 9000, existing email 9001 — both untouched)
+#   Redis:              6381:6379  (RCS 6379, existing email 6380 — both untouched)
+
+services:
+  clickhouse-email-noauth:
+    image: clickhouse/clickhouse-server:24.3-alpine
+    container_name: clickhouse-email-noauth
+    restart: unless-stopped
+    ports:
+      - "8125:8123"
+      - "9002:9000"
+    environment:
+      CLICKHOUSE_DB: email_noauth_db
+      CLICKHOUSE_USER: email_noauth_user
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-email_noauth_pass}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse-email-noauth-data:/var/lib/clickhouse
+      - clickhouse-email-noauth-logs:/var/log/clickhouse-server
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user email_noauth_user --password ${CLICKHOUSE_PASSWORD:-email_noauth_pass} --query 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis-email-noauth:
+    image: redis:7-alpine
+    container_name: redis-email-noauth
+    restart: unless-stopped
+    ports:
+      - "6381:6379"
+    command: >
+      redis-server
+      --appendonly yes
+      --requirepass ${REDIS_PASSWORD:-email_noauth_pass}
+    volumes:
+      - redis-email-noauth-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-email_noauth_pass}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  clickhouse-email-noauth-data:
+    name: clickhouse-email-noauth-data
+  clickhouse-email-noauth-logs:
+    name: clickhouse-email-noauth-logs
+  redis-email-noauth-data:
+    name: redis-email-noauth-data
