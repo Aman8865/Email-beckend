@@ -20,6 +20,7 @@ from .variable_renderer import render_variables
 from .email_sender import send_campaign_email
 from .sender_crypto import decrypt
 from .unsubscribe_token import generate_unsubscribe_token
+from .quota import check_and_reserve, QuotaExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -42,14 +43,16 @@ def _load_template_html(template_id):
 
 
 def _build_sender_config(sender):
-    return {
+    config = {
         'host':     sender.smtp_host,
         'port':     sender.smtp_port,
         'username': sender.smtp_username,
         'password': decrypt(sender.smtp_password_enc),
         'use_tls':  sender.smtp_use_tls,
         'use_ssl':  sender.smtp_use_ssl,
-    }, sender.email_address
+    }
+    meta = {'id': sender.id, 'daily_limit': sender.daily_limit}
+    return config, sender.email_address, meta
 
 
 def _pick_default_sender():
@@ -131,7 +134,7 @@ def _load_sender_config(sender_id):
                     default_sender.id, default_sender.email_address)
         return _build_sender_config(default_sender)
 
-    return None, None
+    return None, None, None
 
 
 def _finalize_campaign_if_done(campaign_id):
@@ -344,10 +347,38 @@ def send_single_email(
     # of crashing the task or silently falling back to env-default.
     sender_config = None
     sender_email = None
+    sender_meta = None
 
     try:
-        sender_config, sender_email = _load_sender_config(sender_id)
+        sender_config, sender_email, sender_meta = _load_sender_config(sender_id)
         effective_from_email = sender_email or from_email
+
+        # Daily rate limit (per-sender). Atomically reserves a slot in Redis.
+        # Reservation happens BEFORE SMTP connect so concurrent workers can't
+        # all squeeze past the limit. If the SMTP send later fails, we don't
+        # roll the counter back — a failed attempt still hit the upstream
+        # provider's quota.
+        quota_reserved = False
+        if sender_meta and sender_meta.get('id') and sender_meta.get('daily_limit'):
+            try:
+                check_and_reserve(sender_meta['id'], sender_meta['daily_limit'])
+                quota_reserved = True
+            except QuotaExceeded as q:
+                logger.warning('Quota hit for sender %s: %s', sender_meta['id'], q)
+                EmailMessageOutCH.insert_send_result({
+                    'campaign_id': campaign_id,
+                    'recipient_email': recipient_email,
+                    'subject': rendered_subject,
+                    'body_html': rendered_html,
+                    'from_email': from_email or '',
+                    'from_name': from_name or '',
+                    'status': 'skipped',
+                    'failure_reason': f'daily quota reached ({q.sent}/{q.limit})',
+                })
+                EmailMessageInCH.delete_recipient(campaign_id, recipient_email)
+                _finalize_campaign_if_done(campaign_id)
+                return {'status': 'skipped', 'to': recipient_email, 'reason': 'quota'}
+        _ = quota_reserved  # reserved for future rollback hook
 
         print(f'[TASK] send_single_email → {recipient_email} '
               f'(campaign={campaign_id}, retry={self.request.retries}, '

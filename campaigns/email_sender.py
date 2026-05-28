@@ -11,9 +11,27 @@ Send campaign emails. Two modes:
      The user's password arrives already decrypted (`tasks.py` decrypts
      it before calling here).
 """
+import re
 import traceback
+from email.utils import formataddr
 from django.core.mail import EmailMultiAlternatives, get_connection
 from django.conf import settings
+
+
+def _clean_display_name(name):
+    """Strip characters that break RFC 5322 address parsing.
+
+    Commas, semicolons, and angle brackets in a display name are the
+    canonical way to corrupt the From header — Django's mail backend
+    treats them as address-list separators and raises "empty element
+    in address-list". Also drop newlines (header-injection) and
+    leading/trailing whitespace.
+    """
+    if not name:
+        return ''
+    cleaned = re.sub(r'[,;<>\r\n"]', ' ', str(name)).strip()
+    cleaned = re.sub(r'\s+', ' ', cleaned)
+    return cleaned
 
 
 def _mask(value, head=4, tail=4):
@@ -80,8 +98,11 @@ def send_campaign_email(to_emails, subject, html_content,
     else:
         to_emails = [e.strip() for e in to_emails if e and str(e).strip()]
 
-    from_addr = from_email or getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@example.com')
-    from_header = f'{from_name} <{from_addr}>' if from_name else from_addr
+    from_addr = (from_email or getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@example.com')).strip()
+    clean_name = _clean_display_name(from_name)
+    # formataddr quotes the display name when it contains special chars,
+    # so we never produce a header that Django parses as a comma-list.
+    from_header = formataddr((clean_name, from_addr)) if clean_name else from_addr
 
     # Decide which SMTP credentials to use
     if sender_config:
@@ -138,12 +159,18 @@ def send_campaign_email(to_emails, subject, html_content,
     print(f'  HTML LENGTH   : {len(final_html or "")} chars', flush=True)
     print(f'  UNSUB URL     : {unsubscribe_url or "<none>"}', flush=True)
 
+    safe_reply_to = []
+    for r in (reply_to or []):
+        r = (r or '').strip()
+        if r and ',' not in r and '<' not in r and '\n' not in r:
+            safe_reply_to.append(r)
+
     msg = EmailMultiAlternatives(
         subject=subject,
         body=(final_html or '')[:500] or '(No plain text)',
         from_email=from_header,
         to=to_emails,
-        reply_to=reply_to or [],
+        reply_to=safe_reply_to,
         connection=connection,
         headers=extra_headers or None,
     )

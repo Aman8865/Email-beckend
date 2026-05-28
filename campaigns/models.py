@@ -55,6 +55,12 @@ class EmailSender(models.Model):
     verified          = models.BooleanField(default=False)
     last_verified_at  = models.DateTimeField(null=True, blank=True)
     is_default        = models.BooleanField(default=False)
+
+    # Daily send quota (rolling 24 hr per UTC day). Counter lives in Redis
+    # under key `smtp_quota:<sender_id>:<YYYY-MM-DD>` and auto-expires after
+    # 48 hr. Set to 0 to disable the limit for this sender.
+    daily_limit       = models.PositiveIntegerField(default=295)
+
     created_at        = models.DateTimeField(auto_now_add=True)
     updated_at        = models.DateTimeField(auto_now=True)
 

@@ -141,6 +141,10 @@ class EmailSenderSerializer(serializers.ModelSerializer):
 
     # Read-only flag so frontend can show "password set" without exposing it
     password_set = serializers.SerializerMethodField()
+    # Today's usage counter (UTC day) — pulled live from Redis
+    sent_today   = serializers.SerializerMethodField()
+    # Owner snapshot — admin UI uses this to group senders by user.
+    owner_info   = serializers.SerializerMethodField()
 
     class Meta:
         model = EmailSender
@@ -165,16 +169,35 @@ class EmailSenderSerializer(serializers.ModelSerializer):
             'verified',
             'last_verified_at',
             'is_default',
+            'daily_limit',
+            'sent_today',             # read-only computed (Redis)
+            'owner_info',             # read-only computed (admin only)
             'created_at',
             'updated_at',
         ]
         read_only_fields = [
             'id', 'user_id', 'verified', 'last_verified_at',
-            'created_at', 'updated_at', 'password_set',
+            'created_at', 'updated_at', 'password_set', 'sent_today',
+            'owner_info',
         ]
 
     def get_password_set(self, obj):
         return bool(obj.smtp_password_enc)
+
+    def get_sent_today(self, obj):
+        from .quota import get_sent_today
+        return get_sent_today(obj.id)
+
+    def get_owner_info(self, obj):
+        u = obj.owner
+        if not u:
+            return None
+        return {
+            'id':        u.id,
+            'user_id':   str(u.user_id) if getattr(u, 'user_id', None) else None,
+            'email':     getattr(u, 'email', '') or '',
+            'full_name': getattr(u, 'full_name', '') or '',
+        }
 
     def validate_email_address(self, value):
         v = (value or '').strip()
